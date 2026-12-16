@@ -299,7 +299,9 @@ extension HLSVideoEngine {
             } else {
                 self.savedAudioConfig = cfg
                 do {
-                    let prod = try makeProducer(baseIndex: initialProducerBaseIndex)
+                    let prod = try makeProducer(
+                        baseIndex: initialProducerBaseIndex,
+                        initialResumeTargetIndex: initialResumeTargetIndex)
                     if sourceIsAtmos {
                         EngineLog.emit(
                             "[HLSVideoEngine] EAC3+JOC Atmos: stream-copy engaged; DD+/JOC bitstream "
@@ -418,7 +420,9 @@ extension HLSVideoEngine {
                     }
                 }
                 do {
-                    let prod = try makeProducer(baseIndex: initialProducerBaseIndex)
+                    let prod = try makeProducer(
+                        baseIndex: initialProducerBaseIndex,
+                        initialResumeTargetIndex: initialResumeTargetIndex)
                     // The label and the CODECS attribute come from the encoder the bridge ACTUALLY opened,
                     // not from the mode: `.surroundCompat` on a stereo source produces fLaC, and a master
                     // playlist that advertises ec-3 for a FLAC track is a load failure, not a cosmetic slip.
@@ -484,6 +488,8 @@ extension HLSVideoEngine {
                : ": the source carries no audio to deliver"),
             category: .session
         )
-        return try makeProducer(baseIndex: initialProducerBaseIndex)
+        return try makeProducer(
+            baseIndex: initialProducerBaseIndex,
+            initialResumeTargetIndex: initialResumeTargetIndex)
     }
 }

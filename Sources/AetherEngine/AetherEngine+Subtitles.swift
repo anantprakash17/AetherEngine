@@ -924,6 +924,7 @@ extension AetherEngine {
         let formatHint = customFormatHint
         let probesize = loadedOptions.probesize
         let maxAnalyzeDuration = loadedOptions.maxAnalyzeDuration
+        let maxReadAheadBytes = loadedOptions.maxSourceReadAheadBytes
         let titleID = activeDiscTitleID
         subtitleForwardPrefetchActiveLead = lead
         subtitleForwardPrefetchActiveRole = role
@@ -976,6 +977,7 @@ extension AetherEngine {
                     url: url, reader: attemptReader, formatHint: formatHint, headers: headers,
                     headerStore: headerStore, decryption: decryption, startAt: resumeAt, callerProbesize: probesize,
                     callerMaxAnalyzeDuration: maxAnalyzeDuration,
+                    maxReadAheadBytes: maxReadAheadBytes,
                     selectTitleID: titleID, store: store, leadSeconds: lead,
                     landingWindow: landingWindow, link: link)
                 guard outcome.exit.isRestartable, !Task.isCancelled else { return }
@@ -1095,6 +1097,7 @@ extension AetherEngine {
         url: URL, reader: IOReader?, formatHint: String?, headers: [String: String],
         headerStore: RequestHeaderStore?, decryption: ClearKeyDecryption?,
         startAt: Double, callerProbesize: Int64?, callerMaxAnalyzeDuration: Int64?,
+        maxReadAheadBytes: Int? = nil,
         selectTitleID: Int?, store: SubtitlePacketStore, leadSeconds: Double,
         landingWindow: SubtitleForwardPrefetcher.LandingWindow,
         link: SideReaderLinkArbiter?
@@ -1105,6 +1108,7 @@ extension AetherEngine {
             .withRequestHeaders(headerStore)
             // AE#1180: the pacing stream is video, whose samples are encrypted too.
             .withDecryption(decryption)
+            .withMaxReadAheadBytes(maxReadAheadBytes)
         let registered = await MainActor.run { [weak self] () -> Bool in
             guard !Task.isCancelled, let self else { return false }
             self.subtitleForwardPrefetchDemuxer = demuxer
@@ -2302,6 +2306,7 @@ extension AetherEngine {
         // #76: same bounded-probe + active-title open as the inline reader.
         let probesize = loadedOptions.probesize
         let maxAnalyzeDuration = loadedOptions.maxAnalyzeDuration
+        let maxReadAheadBytes = loadedOptions.maxSourceReadAheadBytes
         let titleID = activeDiscTitleID
         let link = SideReaderLinkArbiter(gate: sideReaderLinkGate)
         let isCustom = isCustomSource
@@ -2320,6 +2325,7 @@ extension AetherEngine {
                     url: url, reader: attemptReader, formatHint: formatHint, headers: headers,
                     headerStore: headerStore, decryption: decryption, pairs: pairs, startAt: resumeAt, videoWidth: w, videoHeight: h,
                     callerProbesize: probesize, callerMaxAnalyzeDuration: maxAnalyzeDuration,
+                    maxReadAheadBytes: maxReadAheadBytes,
                     selectTitleID: titleID, readToEOF: readToEOF, link: link
                 )
                 switch Self.nativeReaderDisposition(
@@ -2443,6 +2449,7 @@ extension AetherEngine {
         pairs: [(streamIndex: Int32, store: NativeSubtitleCueStore)],
         startAt: Double, videoWidth: Int32, videoHeight: Int32,
         callerProbesize: Int64? = nil, callerMaxAnalyzeDuration: Int64? = nil,
+        maxReadAheadBytes: Int? = nil,
         selectTitleID: Int? = nil, readToEOF: Bool = false,
         link: SideReaderLinkArbiter? = nil
     ) async -> NativeSubtitleReaderOutcome {
@@ -2451,6 +2458,7 @@ extension AetherEngine {
             callerProbesize: callerProbesize, callerMaxAnalyzeDuration: callerMaxAnalyzeDuration).withReaderLabel("nativesubs")
             .withRequestHeaders(headerStore)
             .withDecryption(decryption)
+            .withMaxReadAheadBytes(maxReadAheadBytes)
         let registered = await MainActor.run { [weak self] () -> Bool in
             guard !Task.isCancelled, let self else { return false }
             self.nativeSubtitleReadersDemuxer = demuxer

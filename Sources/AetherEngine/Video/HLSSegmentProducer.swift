@@ -176,6 +176,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private let cache: SegmentCache
     /// Segment index offset; 0 for initial-start, non-zero for restart sessions.
     private let baseIndex: Int
+    /// Target segment index for an initial pre-anchored VOD resume (`baseIndex < target`).
+    /// While no consumer fetch has declared a target yet (`cache.targetIndex < 0`), segments up to
+    /// and including this target bypass the fetch high-water park so startup reaches the resume
+    /// segment without stalling on AVPlayer's first GET.
+    let initialResumeTargetIndex: Int?
     /// The segment index this producer is anchored at (#93 residual: the provider skips firing
     /// restarts at indices the active producer demonstrably covers).
     var anchoredBaseIndex: Int { baseIndex }
@@ -1677,6 +1682,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         sideAudioDemuxer: Demuxer? = nil,
         cache: SegmentCache,
         baseIndex: Int = 0,
+        initialResumeTargetIndex: Int? = nil,
         targetSegmentDurationSeconds: Double = 6.0,
         videoFallbackDurationPts: Int64,
         audioFallbackDurationPts: Int64 = 0,
@@ -1758,6 +1764,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
         self.configuredAudioSourceStreamIndex = audio?.sourceStreamIndex
         self.cache = cache
         self.baseIndex = baseIndex
+        self.initialResumeTargetIndex = (!isLive && initialResumeTargetIndex.map { $0 > baseIndex } == true)
+            ? initialResumeTargetIndex
+            : nil
         self.sourceVideoTimeBase = video.timeBase
         self.videoCodecparForTap = video.codecpar
         // Each producer follows the track's drift against the grid segment by segment
@@ -2193,6 +2202,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 H264SPS.annexBExtradata(sps: sps, pps: pps))
     }
 
+    /// Whether a VOD startup segment sits inside the pre-target resume prebuffer
+    /// (`baseIndex < segmentIndex <= initialResumeTargetIndex`) before AVPlayer has declared its
+    /// first fetch target (`consumerTargetIndex < 0`). Those segments must not park on the fetch
+    /// high-water mark, or startup would stall at `baseIndex + 1` until AVPlayer blocks on the
+    /// resume segment GET.
+    static func bypassesStartupBackpressure(
+        segmentIndex: Int,
+        initialResumeTargetIndex: Int?,
+        consumerTargetIndex: Int
+    ) -> Bool {
+        guard let target = initialResumeTargetIndex, consumerTargetIndex < 0 else { return false }
+        return segmentIndex <= target
+    }
+
     /// Pump-side backpressure wait. Returns true on release, false when stop was requested.
     /// #65 diag: an abnormally long park (no playback progress for > threshold) surfaces the producer-vs-AVPlayer
     /// index tuple once, then every 10 s, so a VOD wedge (cacheTarget frozen below target with no watchdog to break
@@ -2491,7 +2514,11 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // and releases immediately).
         // Live never parks on the fetch high-water (see awaitLiveWindowHeadroom); an SSAI
         // versioned-init re-alloc mid-live must not re-enter the park either.
-        if initialSegmentIndex != baseIndex, !isLive {
+        if initialSegmentIndex != baseIndex, !isLive,
+           !Self.bypassesStartupBackpressure(
+               segmentIndex: initialSegmentIndex,
+               initialResumeTargetIndex: initialResumeTargetIndex,
+               consumerTargetIndex: cache.targetIndex) {
             let backpressureTarget = initialSegmentIndex - bufferAheadSegments
             if !awaitBackpressureRelease(target: backpressureTarget, head: initialSegmentIndex, context: "alloc") { return nil }
         }
@@ -2737,10 +2764,18 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // of segments below the head), so the pump cut the rest of the title again.
             if onSequentialSegmentFinalized == nil, !awaitResidentRunHandover(head: newIdx) { return nil }
             let backpressureTarget = newIdx - bufferAheadSegments
+            let startupBypass = Self.bypassesStartupBackpressure(
+                segmentIndex: newIdx,
+                initialResumeTargetIndex: initialResumeTargetIndex,
+                consumerTargetIndex: cache.targetIndex)
             let parkSkipped = onSequentialSegmentFinalized != nil
                 && Self.sequentialParkWouldSelfDeadlock(target: backpressureTarget,
                                                         highestAdvertised: seqHighestAdvertisedIndex)
-            if parkSkipped {
+            if startupBypass {
+                // Pre-anchored VOD resume startup: keep marching through the backward prebuffer
+                // up to the resume target before AVPlayer's first segment GET arrives. Disk budget
+                // and stop checks below still apply.
+            } else if parkSkipped {
                 // #369: skip the self-deadlocking park; the disk budget below stays the resource
                 // bound, and normal parking resumes as soon as the frontier catches back up.
                 if !loggedSequentialParkSkip {

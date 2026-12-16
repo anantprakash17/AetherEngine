@@ -937,6 +937,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         set { stateLock.lock(); _lastRestartIndex = newValue; stateLock.unlock() }
     }
     private var _lastRestartIndex: Int = 0
+    private let initialColdStartLead: Int
 
     /// 8 absorbs AVPlayer's 5-7 segment speculative prefetch at 4 s segments (~32 s headroom)
     /// while keeping user-initiated 30+ s scrubs below the threshold. Tightened to 3 once;
@@ -1165,6 +1166,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         marchRateSettleSeconds: TimeInterval = 0.7,
         marchRateBurstWindowSeconds: TimeInterval = 1.5,
         initialRestartIndex: Int = 0,
+        initialColdStartLead: Int = 2,
         repositionWaitSlice: TimeInterval = 8.0,
         sparseHoleWaitSlice: TimeInterval = 2.0,
         repositionRideCapSeconds: TimeInterval = 90.0,
@@ -1225,6 +1227,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
         self._marchRateSettleSeconds = marchRateSettleSeconds
         self.marchRateBurstWindowSeconds = marchRateBurstWindowSeconds
         self._lastRestartIndex = initialRestartIndex
+        self.initialColdStartLead = max(2, initialColdStartLead)
         self.repositionWaitSlice = repositionWaitSlice
         self.sparseHoleWaitSlice = sparseHoleWaitSlice
         self.repositionRideCapSeconds = repositionRideCapSeconds
@@ -2242,7 +2245,7 @@ final class VideoSegmentProvider: HLSSegmentProvider, @unchecked Sendable {
             // producer was at idx 1314 and AVPlayer requested seg-0 after a back-scrub (30 s timeout).
             // Only AHEAD of the anchor is a cold start. A producer never writes below where it was
             // anchored, so seg6 under a producer at seg8 waited the whole 30 s before its restart.
-            needsRestart = index < lastRestartIndex || index - lastRestartIndex > 2
+            needsRestart = index < lastRestartIndex || index - lastRestartIndex > initialColdStartLead
         }
 
         if needsRestart, let restart = restartHandler {

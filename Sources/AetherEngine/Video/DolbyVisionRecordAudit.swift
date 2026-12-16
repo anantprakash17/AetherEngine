@@ -135,7 +135,8 @@ public enum DolbyVisionRecordAudit {
     @discardableResult
     static func addRecordIfProfile5(
         codecpar: UnsafeMutablePointer<AVCodecParameters>, url: URL, extraHeaders: [String: String],
-        decryption: ClearKeyDecryption? = nil
+        decryption: ClearKeyDecryption? = nil,
+        maxReadAheadBytes: Int? = nil
     ) -> Bool {
         let hasRecord = (0..<Int(codecpar.pointee.nb_coded_side_data)).contains {
             codecpar.pointee.coded_side_data?[$0].type == AV_PKT_DATA_DOVI_CONF
@@ -146,7 +147,8 @@ public enum DolbyVisionRecordAudit {
             colorTransfer: codecpar.pointee.color_trc, colorMatrix: codecpar.pointee.color_space,
             colorPrimaries: codecpar.pointee.color_primaries) else { return false }
         let rpu = rpuProfileOfSource(
-            url: url, extraHeaders: extraHeaders, decryption: decryption, packetBudget: recordlessPacketBudget)
+            url: url, extraHeaders: extraHeaders, decryption: decryption,
+            maxReadAheadBytes: maxReadAheadBytes, packetBudget: recordlessPacketBudget)
         guard rpuProvesProfile5(rpu), synthesizeProfile5Record(codecpar) else {
             EngineLog.emit(
                 "[AetherEngine] AE#recordless: untagged 10-bit HEVC with no DV record, RPU "
@@ -183,6 +185,7 @@ public enum DolbyVisionRecordAudit {
     /// class of source that is already broken without it, and by no other.
     static func rpuProfileOfSource(
         url: URL, extraHeaders: [String: String], decryption: ClearKeyDecryption? = nil,
+        maxReadAheadBytes: Int? = nil,
         packetBudget: Int = auditPacketBudget
     ) -> Int? {
         let demuxer = Demuxer()
@@ -191,7 +194,8 @@ public enum DolbyVisionRecordAudit {
             try demuxer.open(
                 url: url, extraHeaders: extraHeaders,
                 profile: .dolbyVisionRecordAuditDemuxer(callerProbesize: nil, callerMaxAnalyzeDuration: nil)
-                    .withDecryption(decryption))
+                    .withDecryption(decryption)
+                    .withMaxReadAheadBytes(maxReadAheadBytes))
         } catch {
             return nil
         }

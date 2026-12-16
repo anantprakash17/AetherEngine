@@ -34,6 +34,7 @@ extension AetherEngine {
             probesize: options.probesize, maxAnalyzeDuration: options.maxAnalyzeDuration)
             .withSequentialOrigin(options.sequentialOrigin, declaredDuration: options.declaredDurationSeconds)
             .withHeldSourceConnection(options.heldSourceConnection)
+            .withMaxReadAheadBytes(options.maxSourceReadAheadBytes)
             .skippingAttachments(!attachmentReadPlan.readsAtOpen)
             .withSourceOpenPolicy(options.sourceOpenPolicy)
             .withDetourBlockCap(options.detourBlockBudgetSeconds)
@@ -1180,8 +1181,10 @@ extension AetherEngine {
             // #377: the session's own opens (fallback, live reopen, restart reopen) keep the transport
             // the host asked for; without it the flag lasts exactly as long as the pre-opened demuxer.
             heldSourceConnection: loadedOptions.heldSourceConnection,
+            maxSourceReadAheadBytes: loadedOptions.maxSourceReadAheadBytes,
             declaredDurationSeconds: loadedOptions.declaredDurationSeconds,
             forwardBufferSegments: forwardBufferSegmentsForSession(loadedOptions.forwardBufferSegments),
+            resumeBackwardBufferSegments: loadedOptions.resumeBackwardBufferSegments,
             sessionCacheByteBudget: loadedOptions.sessionCacheByteBudget,
             sessionCacheHardLimitBytes: loadedOptions.sessionCacheHardLimitBytes,
             sessionCacheFreeReserveBytes: loadedOptions.sessionCacheFreeReserveBytes,

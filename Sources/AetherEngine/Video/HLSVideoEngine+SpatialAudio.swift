@@ -398,7 +398,9 @@ extension HLSVideoEngine {
             }
         }
         do {
-            let producer = try makeProducer(baseIndex: initialProducerBaseIndex)
+            let producer = try makeProducer(
+                baseIndex: initialProducerBaseIndex,
+                initialResumeTargetIndex: initialResumeTargetIndex)
             audioHLSCodecs = bridge.hlsCodecs
             // Short on purpose: hosts append it to a track title in one-line stats rows.
             let bed = bridge.binaural ? "binaural (\(layout.rawValue))"

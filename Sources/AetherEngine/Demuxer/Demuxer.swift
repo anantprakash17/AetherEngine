@@ -74,6 +74,10 @@ struct DemuxerOpenProfile: Sendable {
     /// the one shape a held connection must not take.
     var avioHeldConnection: Bool = false
 
+    /// `LoadOptions.maxSourceReadAheadBytes`: opt-in VOD cap on `AVIOReader`'s HTTP Range chunk size
+    /// and sliding window high/low water marks. `nil` keeps the reader's defaults.
+    var avioMaxReadAheadBytes: Int? = nil
+
     /// AE#956: open a Matroska source without reading its attachments (`skip_attachments`). Only two
     /// opens read them: the session's probe demuxer when the load's `AttachmentReadPlan` says
     /// `.atOpen`, and the attachment side reader that fetches them after the first frame (AE#1129).
@@ -269,6 +273,13 @@ struct DemuxerOpenProfile: Sendable {
     func withHeldSourceConnection(_ held: Bool) -> DemuxerOpenProfile {
         var copy = self
         copy.avioHeldConnection = held
+        return copy
+    }
+
+    /// A copy of `self` carrying the host's opt-in source read-ahead cap.
+    func withMaxReadAheadBytes(_ bytes: Int?) -> DemuxerOpenProfile {
+        var copy = self
+        copy.avioMaxReadAheadBytes = bytes
         return copy
     }
 
@@ -1137,6 +1148,7 @@ public final class Demuxer: @unchecked Sendable {
             sequentialOnly: openProfile.avioSequentialOnly,
             detourBlockCap: openProfile.avioDetourBlockCap,
             heldConnection: openProfile.avioHeldConnection,
+            maxReadAheadBytes: openProfile.avioMaxReadAheadBytes,
             sourceOpenPolicy: openProfile.sourceOpenPolicy,
             requestHeaderStore: openProfile.requestHeaders,
             diagnosticContext: openProfile.diagnosticContext,
@@ -1581,7 +1593,8 @@ public final class Demuxer: @unchecked Sendable {
             if idx >= 0, let codecpar = ctx.pointee.streams[Int(idx)]?.pointee.codecpar {
                 DolbyVisionRecordAudit.addRecordIfProfile5(
                     codecpar: codecpar, url: source.url, extraHeaders: source.headers,
-                    decryption: openProfile.decryption)
+                    decryption: openProfile.decryption,
+                    maxReadAheadBytes: openProfile.avioMaxReadAheadBytes)
             }
         }
     }

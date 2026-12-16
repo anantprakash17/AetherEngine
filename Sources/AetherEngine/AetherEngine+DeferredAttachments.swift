@@ -142,6 +142,7 @@ extension AetherEngine {
         let profile = DemuxerOpenProfile.attachmentSideReader
             .withSourceOpenPolicy(loadedOptions.sourceOpenPolicy)
             .withDetourBlockCap(loadedOptions.detourBlockBudgetSeconds)
+            .withMaxReadAheadBytes(loadedOptions.maxSourceReadAheadBytes)
             .withDiagnosticContext(loadedOptions.sourceDiagnosticsContext)
             .withRequestHeaders(sessionRequestHeaders)
         let headers = loadedOptions.httpHeaders

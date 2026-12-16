@@ -685,6 +685,55 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     // highWater-to-lowWater drain cycle when the origin outruns it.
     static let persistentRangeBytes: Int64 = 32 * 1024 * 1024
 
+    struct ReadAheadBounds: Equatable, Sendable {
+        let winHighWater: Int
+        let winLowWater: Int
+        let persistentRangeBytes: Int64
+        let seekKeepForwardLimit: Int
+        let detourBlockSize: Int
+        let detourReanchorBytes: Int64
+    }
+
+    /// Resolves the reader's sliding-window high/low water marks, persistent Range chunk size,
+    /// forward-seek keep threshold, and detour block/reanchor sizes.
+    /// When `requested` is nil or `isLive` is true, existing defaults are preserved byte-identically
+    /// (while keeping `winLowWater <= winHighWater / 2` for small explicit test overrides).
+    /// When `!isLive` and `requested` is provided, clamps to 2 MiB...32 MiB and bounds every
+    /// VOD read-ahead path accordingly.
+    static func resolvedReadAhead(
+        requested: Int?,
+        isLive: Bool,
+        windowHighWaterOverride: Int? = nil
+    ) -> ReadAheadBounds {
+        if isLive || requested == nil {
+            let high = max(1, windowHighWaterOverride
+                ?? (isLive ? liveWinHighWaterDefault : winHighWaterDefault))
+            let low = min(Self.winLowWater, max(1, high / 2))
+            return ReadAheadBounds(
+                winHighWater: high,
+                winLowWater: low,
+                persistentRangeBytes: Self.persistentRangeBytes,
+                seekKeepForwardLimit: Self.seekKeepForwardLimit,
+                detourBlockSize: Self.detourBlockSize,
+                detourReanchorBytes: Self.detourReanchorBytes
+            )
+        }
+        let cap = min(max(requested!, 2 * 1024 * 1024), Int(Self.persistentRangeBytes))
+        let high = max(1, windowHighWaterOverride.map { min($0, cap) } ?? min(Self.winHighWaterDefault, cap))
+        let low = min(Self.winLowWater, max(1, high / 2))
+        let seekKeep = min(Self.seekKeepForwardLimit, high)
+        let detourBlock = min(Self.detourBlockSize, cap)
+        let detourReanchor = min(Self.detourReanchorBytes, Int64(2 * detourBlock))
+        return ReadAheadBounds(
+            winHighWater: high,
+            winLowWater: low,
+            persistentRangeBytes: Int64(cap),
+            seekKeepForwardLimit: seekKeep,
+            detourBlockSize: detourBlock,
+            detourReanchorBytes: detourReanchor
+        )
+    }
+
     /// #377: the smallest window room worth a read on a held connection, and therefore the length
     /// of a dormant stretch in the steady state (this over media rate). #310's dose is that
     /// length: 16 MB of window at 1.2 Mbps is ~100 s dormant and produced 11 starvation episodes
@@ -1183,9 +1232,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// `winCond`). Stores only full-size blocks; short bodies are served once but never cached
     /// (see serveFromDetour), so eviction never shadows a re-fetchable tail. Pure copy/eviction
     /// math lives on the cache and is unit-tested without any network.
-    private let detourCache = DetourBlockCache(blockSize: AVIOReader.detourBlockSize,
-                                               maxBlocks: AVIOReader.detourMaxBlocks,
-                                               ceilingBlocks: AVIOReader.detourCeilingBlocks)
+    private let detourCache: DetourBlockCache
     /// When the detour cache was last swept for idle blocks (audit PERF-108). Demux-thread-only.
     private var lastDetourIdleSweepNs: UInt64 = 0
     /// How long a detour block may sit unread before the sweep releases it. An init parameter for
@@ -1448,6 +1495,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// hook would leak into whatever suite runs concurrently. The shipped values are the
     /// two statics above.
     private let winHighWater: Int
+    private let winLowWater: Int
+    private let persistentRangeBytes: Int64
+    private let seekKeepForwardLimit: Int
+    private let detourBlockSize: Int
+    private let detourReanchorBytes: Int64
     /// `LoadOptions.heldSourceConnection` (#377): this reader asks the origin once and pulls,
     /// instead of ending at the high water and asking again at low water. Opt in, an init
     /// parameter rather than a process-wide hook for the same reason `winHighWater` is one, and
@@ -1472,7 +1524,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// AE#927: grows a controlled probe's sequential ranges. Demux thread only, like `position`.
     private var probeRangeGrowth: ProbeRangeGrowth?
 
-    init(url: URL, extraHeaders: [String: String] = [:], label: String = "source", chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false, chunkRequestTimeout: TimeInterval = 35, chunkMaxRetries: Int = 3, boundedInitialFetch: Int64? = nil, sequentialOnly: Bool = false, connStallTimeout: TimeInterval = AVIOReader.connStallTimeoutDefault, trickleFloorBytes: Int64? = nil, windowHighWater: Int? = nil, streamHighWater: Int? = nil, detourIdleSeconds: TimeInterval? = nil, detourFetchBudget: TimeInterval? = nil, detourBlockCap: TimeInterval? = nil, heldConnection: Bool = false, probeControl: ProbeControl? = nil, probeRequestSession: URLSession? = nil, probeRangeCeiling: Int? = nil, sourceOpenPolicy: SourceOpenPolicy = .init(), requestHeaderStore: RequestHeaderStore? = nil, backoffScale: Double = 1, pinIdleSeconds: TimeInterval = AVIOReader.pinIdleRepinSecondsDefault, liveRefusalRetryBudget: TimeInterval = AVIOReader.liveRefusalRetryBudget, persistentRequestSession: URLSession? = nil, diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context, routesDiscMediaType: Bool = false, liveReopenURL: (@Sendable (URL) -> URL?)? = nil) {
+    init(url: URL, extraHeaders: [String: String] = [:], label: String = "source", chunkSize: Int = 4 * 1024 * 1024, prefetchEnabled: Bool = true, isLive: Bool = false, chunkRequestTimeout: TimeInterval = 35, chunkMaxRetries: Int = 3, boundedInitialFetch: Int64? = nil, sequentialOnly: Bool = false, connStallTimeout: TimeInterval = AVIOReader.connStallTimeoutDefault, trickleFloorBytes: Int64? = nil, windowHighWater: Int? = nil, streamHighWater: Int? = nil, detourIdleSeconds: TimeInterval? = nil, detourFetchBudget: TimeInterval? = nil, detourBlockCap: TimeInterval? = nil, heldConnection: Bool = false, maxReadAheadBytes: Int? = nil, probeControl: ProbeControl? = nil, probeRequestSession: URLSession? = nil, probeRangeCeiling: Int? = nil, sourceOpenPolicy: SourceOpenPolicy = .init(), requestHeaderStore: RequestHeaderStore? = nil, backoffScale: Double = 1, pinIdleSeconds: TimeInterval = AVIOReader.pinIdleRepinSecondsDefault, liveRefusalRetryBudget: TimeInterval = AVIOReader.liveRefusalRetryBudget, persistentRequestSession: URLSession? = nil, diagnosticContext: SourceNetworkDiagnostics.Context? = SourceNetworkDiagnostics.context, routesDiscMediaType: Bool = false, liveReopenURL: (@Sendable (URL) -> URL?)? = nil) {
         self.diagnosticContext = diagnosticContext
         self.routesDiscMediaType = routesDiscMediaType
         self.sourceOpenPolicy = sourceOpenPolicy
@@ -1501,9 +1553,30 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         self.connStallTimeout = max(0.05, connStallTimeout)
         self.trickleFloorBytes = max(1, trickleFloorBytes ?? Int64(
             Double(Self.trickleFloorBytesDefault) * self.connStallTimeout / Self.connStallTimeoutDefault))
-        self.winHighWater = max(1, windowHighWater
-            ?? (isLive ? Self.liveWinHighWaterDefault : Self.winHighWaterDefault))
-        self.streamHighWater = max(1, streamHighWater ?? Self.streamHighWaterDefault)
+        let readAhead = Self.resolvedReadAhead(
+            requested: maxReadAheadBytes,
+            isLive: isLive,
+            windowHighWaterOverride: windowHighWater
+        )
+        self.winHighWater = readAhead.winHighWater
+        self.winLowWater = readAhead.winLowWater
+        self.persistentRangeBytes = readAhead.persistentRangeBytes
+        self.seekKeepForwardLimit = readAhead.seekKeepForwardLimit
+        self.detourBlockSize = readAhead.detourBlockSize
+        self.detourReanchorBytes = readAhead.detourReanchorBytes
+        self.detourCache = DetourBlockCache(
+            blockSize: readAhead.detourBlockSize,
+            maxBlocks: Self.detourMaxBlocks,
+            ceilingBlocks: Self.detourCeilingBlocks
+        )
+        let resolvedStreamHighWater: Int = if let streamHighWater {
+            streamHighWater
+        } else if !isLive, maxReadAheadBytes != nil {
+            min(Self.streamHighWaterDefault, Int(readAhead.persistentRangeBytes))
+        } else {
+            Self.streamHighWaterDefault
+        }
+        self.streamHighWater = max(1, resolvedStreamHighWater)
         self.detourBlockIdleSeconds = detourIdleSeconds ?? Self.detourBlockIdleSecondsDefault
         self.detourFetchBudget = detourFetchBudget ?? Self.detourFetchBudgetSeconds
         self.detourBlockCap = Self.hostDetourBlockBudget(requested: detourBlockCap)
@@ -2960,7 +3033,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     // Re-anchor the streaming connection once detour reads have turned sequential
                     // past the threshold (playback resumed here), so steady playback returns to
                     // the cheap window path instead of fetching 4 MB blocks forever.
-                    if curPosition == detourRunNextExpected && detourRunBytes >= Self.detourReanchorBytes {
+                    if curPosition == detourRunNextExpected && detourRunBytes >= detourReanchorBytes {
                         detourResetRun()
                         sweepIdleDetourBlocks(force: true)
                         timedReconnect(seek: true, at: curPosition)
@@ -3079,7 +3152,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 var refillRetryAfter: TimeInterval = 0
                 let undrained = window.count - max(0, Int(position - winStart))
                 let frontier = winStart + Int64(window.count)
-                if activeTransfer == nil, undrained <= Self.winLowWater,
+                if activeTransfer == nil, undrained <= winLowWater,
                    isLive || fileSize <= 0 || frontier < fileSize {
                     // A live source that closed a connection itself after real data ended it on
                     // plan. Charged here, a reader that lagged its source logged every such end as a
@@ -3119,7 +3192,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             let status = connStatus
             let retryAfter = connRetryAfter
 
-            if curPosition > frontier + Int64(Self.seekKeepForwardLimit) {
+            if curPosition > frontier + Int64(seekKeepForwardLimit) {
                 winCond.unlock()
                 // Far-forward seek. Serve from the detour cache ONLY if the block is already
                 // resident (e.g. the moov region the parser revisits); a genuine forward scrub
@@ -3533,8 +3606,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // parse-time ping-pong still fills the detour cache and preserves its connection.
         guard allowFetch, readDeadline == .distantFuture else { return .miss }
 
-        let blockStart = (offset / Int64(Self.detourBlockSize)) * Int64(Self.detourBlockSize)
-        let blockLen = Int(min(Int64(Self.detourBlockSize), fileSize - blockStart))
+        let blockStart = (offset / Int64(detourBlockSize)) * Int64(detourBlockSize)
+        let blockLen = Int(min(Int64(detourBlockSize), fileSize - blockStart))
         let block: Data
         switch detourFetchBlock(from: blockStart, size: blockLen) {
         case .ok(let fetched):
@@ -3543,9 +3616,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // would cost one reconnect per read, reintroducing a mild storm (#69 review). Serve
             // the short body once; the next read of this block re-fetches.
             if fetched.count == blockLen, !isFullyClosed {
-                detourCache.insert(blockStart / Int64(Self.detourBlockSize), fetched)
+                detourCache.insert(blockStart / Int64(detourBlockSize), fetched)
                 #if DEBUG
-                EngineLog.emit("[AVIOReader] detour fill block=\(blockStart / Int64(Self.detourBlockSize)) offset=\(blockStart) size=\(fetched.count) (resident=\(detourCache.residentCount) cap=\(detourCache.capacity))", category: .demux)
+                EngineLog.emit("[AVIOReader] detour fill block=\(blockStart / Int64(detourBlockSize)) offset=\(blockStart) size=\(fetched.count) (resident=\(detourCache.residentCount) cap=\(detourCache.capacity))", category: .demux)
                 #endif
             }
             block = fetched
@@ -4354,7 +4427,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // consumer is ready, so the ASK is what bounds the window. A pull bounds it at the read
         // instead, and asking for a finite range would put the request cadence straight back. An
         // explicit caller bound still wins, because that caller wants a specific amount read.
-        let resolvedBound: Int64? = boundedTo ?? {
+        let resolvedBound: Int64? = boundedTo.map {
+            isLive ? $0 : min($0, persistentRangeBytes)
+        } ?? {
             guard !openEnded else { return nil }
             guard !heldConnectionEnabled else { return nil }
             guard !isLive else { return nil }
@@ -4364,8 +4439,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // needs the START past the end, which cannot happen here), and necessary because
             // waiting for a resolved size would leave the first connection, the one that reads
             // from byte zero, open-ended.
-            if fileSize > offset { return min(Self.persistentRangeBytes, fileSize - offset) }
-            return fileSize <= 0 ? Self.persistentRangeBytes : nil
+            if fileSize > offset { return min(persistentRangeBytes, fileSize - offset) }
+            return fileSize <= 0 ? persistentRangeBytes : nil
         }()
         // #295: a request that begins inside the resident window, or exactly at its end, is a
         // CONTINUATION rather than a reposition. Resetting `winStart` to it dropped every byte

@@ -1223,6 +1223,12 @@ public struct LoadOptions: Sendable, Equatable {
     /// so a reload cannot change it. Default false, which is every reader shipped so far.
     public var heldSourceConnection: Bool = false
 
+    /// Opt-in cap (in bytes) on the VOD source reader's HTTP Range chunk size and sliding read-ahead
+    /// window, clamped to 2 MiB...32 MiB. Useful on cellular or Data Saver links so starts, seeks,
+    /// and short plays do not pull the default 32 MiB Range chunks or 16 MiB window. Ignored on live
+    /// sessions. Default `nil` keeps the engine's existing 32 MiB / 16 MiB / 8 MiB defaults.
+    public var maxSourceReadAheadBytes: Int? = nil
+
     /// Trusted media duration in seconds, overriding the container/estimate-derived value (same
     /// trust family as the disc MPLS/IFO override, AE#105). Required alongside
     /// `sequentialOrigin` for VOD sources: with the tail read gone the demuxer resolves no
@@ -1323,6 +1329,13 @@ public struct LoadOptions: Sendable, Equatable {
     /// remote server directly.
     public var forwardBufferSegments: Int?
 
+    /// Opt-in backward prebuffer in segments (clamped to 0...4, ~16 s at 4 s segments) when resuming
+    /// mid-file VOD (`startPosition > 0`). Anchors the initial loopback HLS producer up to this many
+    /// segments before the resume target so an immediate rewind (e.g. -10 s) hits `SegmentCache`
+    /// without tearing down and reconnecting the producer. Ignored for live sessions and sequential
+    /// origins. Default `0` keeps existing behavior byte-identical.
+    public var resumeBackwardBufferSegments: Int = 0
+
     /// Optional temporary session-cache budget. Nil retains automatic sizing; zero keeps only the working window.
     public var sessionCacheByteBudget: Int? = nil
     /// Opt-in hard total for resident AND in-flight fMP4 bytes. Unlike retention, this is not raised to the old hard window.
@@ -1338,7 +1351,8 @@ public struct LoadOptions: Sendable, Equatable {
     ///
     /// One stopped session is kept per process, as long as the process lives, in the same disk budget
     /// it had while playing. It is reused only when the next `load()` names the exact same URL with
-    /// options that are equal apart from `sourceDiagnosticsContext`, `progressiveSegmentDelivery` and `autoplay`, the engine derives the same
+    /// options that are equal apart from `sourceDiagnosticsContext`, `progressiveSegmentDelivery`,
+    /// `autoplay`, `resumeBackwardBufferSegments` and `maxSourceReadAheadBytes`, the engine derives the same
     /// output (display, audio stream, Dolby Vision handling) and the source yields the same segment
     /// plan. Any other load deletes it, so does the end of the process, and so does a crash or kill
     /// after the next session's stale sweep (one hour). `AetherEngine.discardRetainedSessionCache()`
@@ -1352,8 +1366,10 @@ public struct LoadOptions: Sendable, Equatable {
 
     /// The options a parked session is matched on: everything but the diagnostics label, which every
     /// load carries a fresh one of, the fragment cadence (`progressiveSegmentDelivery`), which
-    /// changes how a segment reaches AVPlayer but not which bytes it holds, and `autoplay`, which only
-    /// says whether the mount ends playing or paused. A host that restores paused after the
+    /// changes how a segment reaches AVPlayer but not which bytes it holds, `autoplay`, which only
+    /// says whether the mount ends playing or paused, and `resumeBackwardBufferSegments` /
+    /// `maxSourceReadAheadBytes`, which control startup prebuffer depth and network read-ahead
+    /// sizing rather than the cached segment bytes. A host that restores paused after the
     /// background and resumes with a playing start would otherwise never reuse its own segments
     /// (AE#1143 retest).
     var normalizedForSessionParking: LoadOptions {
@@ -1361,6 +1377,8 @@ public struct LoadOptions: Sendable, Equatable {
         copy.sourceDiagnosticsContext = nil
         copy.progressiveSegmentDelivery = true
         copy.autoplay = true
+        copy.resumeBackwardBufferSegments = 0
+        copy.maxSourceReadAheadBytes = nil
         return copy
     }
 
@@ -1605,6 +1623,7 @@ public struct LoadOptions: Sendable, Equatable {
         sequentialOrigin: Bool = false,
         maxConcurrentSourceRequests: Int? = nil,
         heldSourceConnection: Bool = false,
+        maxSourceReadAheadBytes: Int? = nil,
         declaredDurationSeconds: Double? = nil,
         probesize: Int64? = nil,
         maxAnalyzeDuration: Int64? = nil,
@@ -1616,6 +1635,7 @@ public struct LoadOptions: Sendable, Equatable {
         externalSubtitles: [ExternalSubtitleTrack] = [],
         initialSubtitleTrackID: Int? = nil,
         forwardBufferSegments: Int? = nil,
+        resumeBackwardBufferSegments: Int = 0,
         sessionCacheByteBudget: Int? = nil,
         sessionCacheHardLimitBytes: Int? = nil,
         sessionCacheFreeReserveBytes: Int = 0,
@@ -1694,6 +1714,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.sequentialOrigin = sequentialOrigin
         self.maxConcurrentSourceRequests = maxConcurrentSourceRequests
         self.heldSourceConnection = heldSourceConnection
+        self.maxSourceReadAheadBytes = maxSourceReadAheadBytes
         self.declaredDurationSeconds = declaredDurationSeconds
         self.probesize = probesize
         self.maxAnalyzeDuration = maxAnalyzeDuration
@@ -1705,6 +1726,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.externalSubtitles = externalSubtitles
         self.initialSubtitleTrackID = initialSubtitleTrackID
         self.forwardBufferSegments = forwardBufferSegments
+        self.resumeBackwardBufferSegments = resumeBackwardBufferSegments
         self.sessionCacheByteBudget = sessionCacheByteBudget
         self.sessionCacheHardLimitBytes = sessionCacheHardLimitBytes
         self.sessionCacheFreeReserveBytes = max(0, sessionCacheFreeReserveBytes)

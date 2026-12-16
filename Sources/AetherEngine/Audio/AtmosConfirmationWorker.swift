@@ -75,6 +75,7 @@ extension AetherEngine {
         let formatHint = customFormatHint
         let probesize = loadedOptions.probesize
         let maxAnalyzeDuration = loadedOptions.maxAnalyzeDuration
+        let maxReadAheadBytes = loadedOptions.maxSourceReadAheadBytes
         let decryption = loadedOptions.decryption
         let budgetURL = isCustomSource ? nil : url
         // The pass reads the title that plays: stream indices are per disc title (AE#1170 follow-up).
@@ -84,6 +85,7 @@ extension AetherEngine {
                 url: url, budgetURL: budgetURL, source: source, selectTitleID: titleID,
                 formatHint: formatHint, headers: headers,
                 callerProbesize: probesize, callerMaxAnalyzeDuration: maxAnalyzeDuration,
+                maxReadAheadBytes: maxReadAheadBytes,
                 decryption: decryption, candidates: candidates)
         }
     }
@@ -134,6 +136,7 @@ extension AetherEngine {
         url: URL, budgetURL: URL?, source: String, selectTitleID: Int?,
         formatHint: String?, headers: [String: String],
         callerProbesize: Int64?, callerMaxAnalyzeDuration: Int64?,
+        maxReadAheadBytes: Int? = nil,
         decryption: ClearKeyDecryption?, candidates: [Int32]
     ) async {
         var confirmed: [Int32] = []
@@ -148,6 +151,7 @@ extension AetherEngine {
             if await confirmAtmosForOneTrack(
                 url: url, selectTitleID: selectTitleID, formatHint: formatHint, headers: headers,
                 callerProbesize: callerProbesize, callerMaxAnalyzeDuration: callerMaxAnalyzeDuration,
+                maxReadAheadBytes: maxReadAheadBytes,
                 decryption: decryption, targetIndex: index
             ) {
                 confirmed.append(index)
@@ -184,6 +188,7 @@ extension AetherEngine {
     nonisolated private func confirmAtmosForOneTrack(
         url: URL, selectTitleID: Int?, formatHint: String?, headers: [String: String],
         callerProbesize: Int64?, callerMaxAnalyzeDuration: Int64?,
+        maxReadAheadBytes: Int? = nil,
         decryption: ClearKeyDecryption?, targetIndex: Int32
     ) async -> Bool {
         // A fresh clone per pass: a demuxer owns its reader's cursor, so the passes cannot share one.
@@ -215,7 +220,8 @@ extension AetherEngine {
             demuxer, url: url, reader: reader, formatHint: formatHint, headers: headers,
             callerProbesize: callerProbesize, callerMaxAnalyzeDuration: callerMaxAnalyzeDuration,
             selectTitleID: selectTitleID,
-            decryption: decryption
+            decryption: decryption,
+            maxReadAheadBytes: maxReadAheadBytes
         ) else { return false }
         guard !Task.isCancelled else { return false }
         return AetherEngine.detectAtmos(
@@ -231,12 +237,14 @@ extension AetherEngine {
         _ demuxer: Demuxer, url: URL, reader: IOReader?, formatHint: String?,
         headers: [String: String], callerProbesize: Int64?, callerMaxAnalyzeDuration: Int64?,
         selectTitleID: Int? = nil,
-        decryption: ClearKeyDecryption? = nil
+        decryption: ClearKeyDecryption? = nil,
+        maxReadAheadBytes: Int? = nil
     ) -> Bool {
         // AE#1180: the pass reads audio samples, so an encrypted track needs the session's keys.
         let profile = DemuxerOpenProfile.atmosConfirmationDemuxer(
             callerProbesize: callerProbesize, callerMaxAnalyzeDuration: callerMaxAnalyzeDuration)
             .withDecryption(decryption)
+            .withMaxReadAheadBytes(maxReadAheadBytes)
         do {
             if let reader {
                 try demuxer.open(reader: reader, formatHint: formatHint, profile: profile,

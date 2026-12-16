@@ -15,7 +15,7 @@ extension AetherEngine {
     ///
     /// - Parameters:
     ///   - url: Media source (`file://`, `http://`, or `https://`).
-    ///   - options: Read for `httpHeaders`, `skipsContainerAttachments`, `untaggedVideoColor` and `decryption`; other flags ignored (no playback session).
+    ///   - options: Read for `httpHeaders`, `skipsContainerAttachments`, `untaggedVideoColor`, `decryption` and `maxSourceReadAheadBytes`; other flags ignored (no playback session).
     ///   - limits: Optional shared input, packet and monotonic time limits.
     ///   - cancellation: Optional one-shot token, callable from another thread or a task cancellation handler.
     ///   - discTitleID: On a disc, the title to open (an id from `discTitles`), so tracks, duration and
@@ -359,6 +359,7 @@ extension AetherEngine {
     /// budget sized for a header.
     private nonisolated static func probeOpenProfile(limits: ProbeLimits?, options: LoadOptions) -> DemuxerOpenProfile {
         let base = DemuxerOpenProfile.playback.skippingAttachments(options.skipsContainerAttachments)
+            .withMaxReadAheadBytes(options.maxSourceReadAheadBytes)
             .withUntaggedVideoColor(options.untaggedVideoColor)
             .withDecryption(options.decryption)
         guard let limits else { return base }
@@ -470,7 +471,8 @@ extension AetherEngine {
     ) throws -> SoftwareDecodeProbeResult {
         let demuxer = Demuxer()
         try demuxer.open(url: url, extraHeaders: options.httpHeaders,
-                         profile: .playback.withDecryption(options.decryption))
+                         profile: .playback.withDecryption(options.decryption)
+                            .withMaxReadAheadBytes(options.maxSourceReadAheadBytes))
         defer { demuxer.close() }
         return try swDecodeProbeRun(demuxer: demuxer, maxPackets: maxPackets)
     }
