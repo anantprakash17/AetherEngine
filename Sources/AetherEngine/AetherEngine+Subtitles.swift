@@ -2775,6 +2775,10 @@ extension AetherEngine {
         // onto the fresh item even when this call raced a not-yet-current player.
         nativeSubtitleReapplyOrdinal = ordinal
         nativeSubtitleSelectGeneration &+= 1
+        // A newer selection (a marker included, which serves empty by design) supersedes a pending
+        // empty-rendition retry.
+        nativeSubtitleCueRetryTask?.cancel()
+        nativeSubtitleCueRetryTask = nil
         let generation = nativeSubtitleSelectGeneration
         let marker = nativeSubtitleSelectionIsMarker
         // AE#1141: preparing from this call on, so the empty selection on the way reads as that, not as Off.
@@ -2871,6 +2875,7 @@ extension AetherEngine {
                 return
             }
             var prefilledCues: Int?
+            var prefilledStore: NativeSubtitleCueStore?
             if ordinal < nativeSubtitleTrackTable.count, nativeSubtitleTrackTable[ordinal].needsOCR,
                let store = nativeStore(atOrdinal: ordinal) {
                 // A bitmap rendition is filled by the OCR worker, which this selection may have
@@ -2884,6 +2889,7 @@ extension AetherEngine {
                                + "cues=\(store.cueCount) exit=\(exit) waited=\(waited)ms", category: .engine)
                 guard exit != "superseded" else { return }
                 prefilledCues = store.cueCount
+                prefilledStore = store
             } else if let store = nativeStore(atOrdinal: ordinal),
                       store.wholeProgramServe == .retryLater || store.wholeProgramServe == .failedFill {
                 // AE#984 R2: a load-declared sidecar still decoding, or failed (the pick retries it). Its cues land all at once at the
@@ -2900,6 +2906,7 @@ extension AetherEngine {
                                + "ordinal=\(ordinal): \(outcome) cues=\(store.cueCount) "
                                + "waited=\(Int(Date().timeIntervalSince(began) * 1000))ms", category: .engine)
                 prefilledCues = store.cueCount
+                prefilledStore = store
             } else if let stores = nativeSubtitleReaderParams?.stores, ordinal < stores.count {
                 let store = stores[ordinal]
                 let target = currentTime + 240.0
@@ -2931,6 +2938,7 @@ extension AetherEngine {
                 let waited = Int(Date().timeIntervalSince(began) * 1000)
                 EngineLog.emit("[AetherEngine] native subtitle pre-fill done: readMax=\(String(format: "%.1f", store.readMaxCueEnd())) target=\(String(format: "%.1f", target)) cues=\(store.cueCount) exit=\(exit) waited=\(waited)ms readersRunning=\(nativeSubtitleReadersTask != nil)", category: .engine)
                 prefilledCues = store.cueCount
+                prefilledStore = store
             }
             // Sodalite#156: never hand AVKit an EMPTY rendition. The comment above says why the
             // pre-fill exists; this is the half that was missing, and without it the pre-fill is
@@ -2953,9 +2961,26 @@ extension AetherEngine {
             if prefilledCues == 0 {
                 EngineLog.emit("[AetherEngine] native subtitle select refused: rendition ordinal=\(ordinal) "
                                + "is empty at the playhead, and AVKit caches what it is handed. "
-                               + "Leaving it deselected; the readers' re-anchor retries once it has cues",
+                               + "Leaving it deselected; retrying once it has cues",
                                category: .engine)
                 publishNativeSubtitleSelectionState(.refused(ordinal: ordinal), generation: generation)
+                // The re-anchor only fires after a far jump, so a first pick on a store that was
+                // still empty stayed unselected for good. Retry once the first cue lands.
+                if let store = prefilledStore {
+                    nativeSubtitleCueRetryTask?.cancel()
+                    nativeSubtitleCueRetryTask = Task { @MainActor [weak self] in
+                        let wait = BlockingWork.detached { await Self.awaitNativeSubtitleCues(in: store) }
+                        guard await withTaskCancellationHandler(operation: { await wait.value },
+                                                                onCancel: { wait.cancel() }), let self,
+                              !self.nativeSubtitleSelectionIsMarker,
+                              Self.nativeSubtitleStillWanted(wanted: self.nativeSubtitleReapplyOrdinal, ordinal: ordinal,
+                                                             current: self.currentAVPlayer?.currentItem, item: item)
+                        else { return }
+                        EngineLog.emit("[AetherEngine] native subtitle select: cues arrived for ordinal=\(ordinal), retrying", category: .engine)
+                        // The engine's own replay: the host's marker state stays as it set it.
+                        self.applyNativeSubtitleSelection(track: ordinal)
+                    }
+                }
                 return
             }
             // #15: AVKit attaches the legible renderer to whatever selection is active when the rendering
@@ -3038,6 +3063,26 @@ extension AetherEngine {
         guard previous == nil, nativeSubtitleReapplyOrdinal == nil,
               case .preparing = nativeSubtitleSelectionState else { return }
         setNativeSubtitleSelectionState(.idle)
+    }
+
+    /// True while `ordinal` is still the host's last request and `item` is still the player's item: the
+    /// empty-rendition cue retry waits for a cue, and an Off or a different pick that lands meanwhile
+    /// must not be undone by it.
+    nonisolated static func nativeSubtitleStillWanted(wanted: Int?, ordinal: Int,
+                                                      current: AVPlayerItem?, item: AVPlayerItem) -> Bool {
+        wanted == ordinal && current === item
+    }
+
+    /// Waits until `store` holds a cue; false on timeout or cancellation.
+    nonisolated static func awaitNativeSubtitleCues(in store: NativeSubtitleCueStore,
+                                                    timeout: TimeInterval = 60,
+                                                    interval: UInt64 = 500_000_000) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while store.cueCount == 0 {
+            guard Date() < deadline, !Task.isCancelled else { return false }
+            try? await Task.sleep(nanoseconds: interval)
+        }
+        return !Task.isCancelled
     }
 
     /// #88: ordinal of the table entry backing an active track id: embedded ids match
